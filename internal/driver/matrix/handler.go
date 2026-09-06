@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log/slog"
 	"strings"
 	"time"
 
@@ -14,281 +13,426 @@ import (
 	"maunium.net/go/mautrix/id"
 )
 
-// processEvent 处理从 Matrix 接收的事件
-// 过滤掉 Bot 和 Ghost 用户的事件，处理消息和撤回事件
-// 参数:
-//   - evt: Matrix 事件
-func (m *Matrix) processEvent(evt *event.Event) {
-	// 忽略 Bot 自己发送的事件
-	if evt.Sender == m.botUserID {
+// cachedReaction 缓存表情回应事件，以便其撤销可以被转换为移除操作。
+type cachedReaction struct {
+	// target 是该表情回应所指向的事件 ID。
+	target string
+	// key 是表情回应的 emoji 键。
+	key string
+	// sender 是表情回应发送者的快照。
+	sender internal.Sender
+}
+
+// processEventContext 将一个 matrix 事件转换为规范化事件并提交。
+func (m *Matrix) processEventContext(ctx context.Context, evt *event.Event) {
+	if evt == nil {
 		return
 	}
 
-	// 忽略 Ghost 用户发送的事件（由其他平台桥接过来的）
-	prefix := "@" + m.cfg.AppService.Namespace
-	if strings.HasPrefix(evt.Sender.String(), prefix) {
+	if evt.Sender == m.botUserID || strings.HasPrefix(evt.Sender.String(), "@"+m.cfg.AppService.Namespace) {
 		return
 	}
 
-	slog.Debug("Matrix 接收事件",
-		"type", evt.Type,
-		"sender", evt.Sender,
-		"room", evt.RoomID,
-		"raw", func() string {
-			if data, err := json.Marshal(evt); err == nil {
-				return string(data)
-			}
-			return ""
-		}(),
-	)
+	e := &internal.Event{
+		Platform: "matrix",
+		Time:     time.UnixMilli(evt.Timestamp),
+		RoomID:   evt.RoomID.String(),
+		Extra:    internal.Properties{"event_type": evt.Type.Type},
+	}
+	e.Extra["matrix_content"] = matrixContent(evt.Content)
+	if evt.StateKey != nil {
+		e.Extra["state_key"] = *evt.StateKey
+	}
+	if evt.Redacts != "" {
+		e.Extra["redacts"] = evt.Redacts.String()
+	}
+	parseEventContent(evt)
 
-	// 根据事件类型分发处理
 	switch evt.Type {
 	case event.EventMessage:
-		m.handleMessage(evt) // 处理消息事件
+		m.handleMessage(ctx, evt, e)
+	case event.EventReaction:
+		m.handleReaction(ctx, evt, e)
 	case event.EventRedaction:
-		m.handleRedaction(evt) // 处理撤回事件
+		m.handleRedaction(ctx, evt, e)
+	case event.EventSticker:
+		m.handleSticker(ctx, evt, e)
+	case event.StateMember:
+		m.handleMember(ctx, evt, e)
+	case event.StateRoomName:
+		m.handleRoomName(ctx, evt, e)
+	case event.StateTopic:
+		m.handleRoomTopic(ctx, evt, e)
+	case event.StateRoomAvatar:
+		m.handleRoomAvatar(ctx, evt, e)
+	case event.EventEncrypted:
+		e.ID = evt.ID.String()
+		e.Type = internal.TypeNotice
+		e.Sender = m.buildSender(ctx, evt.Sender, evt.RoomID)
+		e.Segments = []internal.Segment{{Type: internal.SegText, Text: "[Matrix 加密消息]"}}
+	default:
+		m.handleUnknown(ctx, evt, e)
+	}
+
+	if e.Type != "" && m.api != nil {
+		m.api.Receive(ctx, e)
 	}
 }
 
-// handleMessage 处理 Matrix 消息事件
-// 转换为统一的内部事件格式并路由到其他平台
-// 参数:
-//   - evt: Matrix 消息事件
-func (m *Matrix) handleMessage(evt *event.Event) {
-	content := evt.Content.AsMessage()
+// parseEventContent 确保 SDK 已从原始形式解析出事件内容。
+func parseEventContent(evt *event.Event) {
+	if evt.Content.Parsed != nil {
+		return
+	}
+	if len(evt.Content.VeryRaw) == 0 && evt.Content.Raw != nil {
+		if data, err := json.Marshal(evt.Content.Raw); err == nil {
+			evt.Content.VeryRaw = data
+		}
+	}
+	if len(evt.Content.VeryRaw) > 0 {
+		_ = evt.Content.ParseRaw(evt.Type)
+	}
+}
 
-	isEdit := false             // 是否为编辑消息
-	originID := evt.ID.String() // 原始消息 ID
+// matrixContent 将事件内容序列化回原始属性映射。
+func matrixContent(content event.Content) internal.Properties {
+	data, err := json.Marshal(&content)
+	if err != nil {
+		return internal.Properties{}
+	}
+	var raw internal.Properties
+	if err = json.Unmarshal(data, &raw); err != nil {
+		return internal.Properties{}
+	}
+	return raw
+}
 
-	// 检查是否为编辑消息（Matrix 使用 m.relates_to 表示关系）
+// handleReaction 将表情回应事件映射为 reaction 事件。
+func (m *Matrix) handleReaction(ctx context.Context, src *event.Event, dst *internal.Event) {
+	content := src.Content.AsReaction()
+	if content == nil || content.RelatesTo.EventID == "" || content.RelatesTo.Key == "" {
+		return
+	}
+	dst.Type = internal.TypeReaction
+	dst.ID = src.ID.String()
+	dst.Sender = m.buildSender(ctx, src.Sender, src.RoomID)
+	dst.RefID = content.RelatesTo.EventID.String()
+	dst.Segments = append(dst.Segments, internal.Segment{Type: internal.SegReaction, ID: src.ID.String(), Text: content.RelatesTo.Key})
+	m.cache.Store("reaction_"+src.ID.String(), cachedReaction{target: dst.RefID, key: content.RelatesTo.Key, sender: *dst.Sender})
+}
+
+// handleMessage 将消息事件映射为 message、edit 或 reply 事件。
+func (m *Matrix) handleMessage(ctx context.Context, src *event.Event, dst *internal.Event) {
+	content := src.Content.AsMessage()
+	if content == nil {
+		return
+	}
+	dst.ID = src.ID.String()
+	dst.Type = internal.TypeMessage
+	dst.Sender = m.buildSender(ctx, src.Sender, src.RoomID)
+
 	if content.RelatesTo != nil && content.RelatesTo.Type == event.RelReplace {
-		isEdit = true
-		originID = content.RelatesTo.EventID.String()
-		// 使用新内容（如果存在）
+		dst.Type = internal.TypeEdit
+		dst.RefID = content.RelatesTo.EventID.String()
 		if content.NewContent != nil {
 			content = content.NewContent
 		}
+	} else if content.RelatesTo != nil && content.RelatesTo.InReplyTo != nil {
+		dst.RefID = content.RelatesTo.InReplyTo.EventID.String()
 	}
 
-	// 获取发送者的显示名称和头像
-	name, avatar := m.getMemberInfo(evt.Sender, evt.RoomID)
-
-	slog.Debug("Matrix 处理消息",
-		"id", originID,
-		"is_edit", isEdit,
-		"user", evt.Sender,
-		"room", evt.RoomID,
-	)
-
-	// 构建内部事件结构
-	e := &internal.Event{
-		ID:     originID,
-		Kind:   internal.Msg,
-		Time:   time.UnixMilli(evt.Timestamp),
-		Plat:   m.Name(),
-		Room:   evt.RoomID.String(),
-		User:   evt.Sender.String(),
-		Name:   name,
-		Avatar: avatar,
-	}
-
-	// 设置编辑标记
-	if isEdit {
-		e.Kind = internal.Edit
-		e.Ref = originID
-	}
-
-	// 处理回复消息（不是编辑的情况下）
-	if !isEdit && content.RelatesTo != nil && content.RelatesTo.InReplyTo != nil {
-		e.Ref = content.RelatesTo.InReplyTo.EventID.String()
-	}
-
-	// 解析消息内容为段列表
-	e.Segs = m.parseMessageContent(content)
-
-	// 发送到路由器处理
-	m.router.Handle(context.Background(), e)
-}
-
-// getMemberInfo 获取房间成员的显示信息
-// 使用缓存减少 API 调用
-// 参数:
-//   - userID: 用户 ID
-//   - roomID: 房间 ID
-//
-// 返回:
-//   - name: 显示名称
-//   - avatar: 头像 URL
-func (m *Matrix) getMemberInfo(userID id.UserID, roomID id.RoomID) (name, avatar string) {
-	name = userID.String() // 默认使用用户 ID
-	cacheKey := "member_" + userID.String()
-
-	// 先查缓存
-	if cached, ok := m.cache.Load(cacheKey); ok {
-		if memberData, ok := cached.(map[string]string); ok {
-			return memberData["name"], memberData["avatar"]
-		}
-	}
-
-	// 从 Matrix 获取成员信息
-	member := m.as.BotIntent().Member(context.Background(), roomID, userID)
-	if member != nil {
-		slog.Debug("Matrix 成功获取成员信息",
-			"user_id", userID,
-			"displayname", member.Displayname,
-			"avatar_url", member.AvatarURL,
-		)
-
-		if member.Displayname != "" {
-			name = member.Displayname // 使用显示名称
-		}
-		if member.AvatarURL != "" {
-			avatar = m.mxcToURL(string(member.AvatarURL)) // 转换头像 URL
-			slog.Debug("Matrix 转换头像URL",
-				"mxc", member.AvatarURL,
-				"http_url", avatar,
-			)
-		}
-
-		// 缓存成员信息
-		m.cache.Store(cacheKey, map[string]string{
-			"name":   name,
-			"avatar": avatar,
-		})
-	} else {
-		slog.Warn("Matrix 获取成员信息失败",
-			"user_id", userID,
-			"room_id", roomID,
-			"使用默认值", name,
-		)
-	}
-	return name, avatar
-}
-
-// parseMessageContent 解析 Matrix 消息内容为内部段格式
-// 参数:
-//   - content: Matrix 消息内容
-//
-// 返回:
-//   - []internal.Seg: 消息段列表
-func (m *Matrix) parseMessageContent(content *event.MessageEventContent) []internal.Seg {
 	switch content.MsgType {
 	case event.MsgText, event.MsgNotice, event.MsgEmote:
-		// 文本类消息
-		body := stripFallback(content.Body) // 去除回复引用部分
+		body := content.Body
 		if content.MsgType == event.MsgEmote {
-			body = "* " + body // Emote 消息添加前缀
+			body = "* " + body
 		}
-		return []internal.Seg{{
-			Kind: "text",
-			Raw:  internal.Props{"txt": body},
-		}}
+
+		body = stripFallback(body)
+		dst.Segments = append(dst.Segments, internal.Segment{
+			Type: internal.SegText,
+			Text: body,
+		})
 
 	case event.MsgImage, event.MsgVideo, event.MsgAudio, event.MsgFile:
-		// 媒体类消息
-		kind := map[event.MessageType]string{
-			event.MsgImage: "image",
-			event.MsgVideo: "video",
-			event.MsgAudio: "audio",
-			event.MsgFile:  "file",
-		}[content.MsgType]
-
-		url := m.mxcToURL(string(content.URL)) // 转换 MXC URL 为 HTTP URL
-		fileName := content.Body
+		if content.File != nil {
+			dst.Segments = append(dst.Segments, internal.Segment{
+				Type: internal.SegText,
+				Text: fmt.Sprintf("[Matrix 加密附件] %s", content.GetFileName()),
+				Extra: internal.Properties{
+					"encrypted":   true,
+					"matrix_file": matrixValue(content.File),
+				},
+			})
+			return
+		}
+		if content.URL == "" {
+			dst.Segments = append(dst.Segments, internal.Segment{
+				Type:  internal.SegText,
+				Text:  fmt.Sprintf("[Matrix 媒体附件不可用] %s", content.GetFileName()),
+				Extra: internal.Properties{"matrix_msgtype": string(content.MsgType)},
+			})
+			return
+		}
+		fileInfo := &internal.FileInfo{
+			URL:  m.mxcToURL(string(content.URL)),
+			Name: content.Body,
+		}
+		if content.Info != nil {
+			fileInfo.Size = int64(content.Info.Size)
+			fileInfo.MimeType = content.Info.MimeType
+			fileInfo.Width = content.Info.Width
+			fileInfo.Height = content.Info.Height
+			fileInfo.Duration = content.Info.Duration / 1000
+		}
 		if content.FileName != "" {
-			fileName = content.FileName // 使用文件名（如果有）
+			fileInfo.Name = content.FileName
 		}
 
-		props := internal.Props{"url": url, "name": fileName}
-		if content.Info != nil && content.Info.Size > 0 {
-			props["size"] = content.Info.Size // 添加文件大小
+		segType := internal.SegFile
+		switch content.MsgType {
+		case event.MsgImage:
+			segType = internal.SegImage
+		case event.MsgVideo:
+			segType = internal.SegVideo
+		case event.MsgAudio:
+			segType = internal.SegAudio
 		}
 
-		return []internal.Seg{{Kind: kind, Raw: props}}
-
+		dst.Segments = append(dst.Segments, internal.Segment{
+			Type: segType,
+			File: fileInfo,
+		})
+	case event.MsgLocation:
+		dst.Segments = append(dst.Segments, internal.Segment{Type: internal.SegText, Text: fmt.Sprintf("[位置] %s %s", content.Body, content.GeoURI)})
 	default:
-		// 未知消息类型
-		return []internal.Seg{{
-			Kind: "text",
-			Raw:  internal.Props{"txt": fmt.Sprintf("[Matrix: %s]", content.MsgType)},
+		if content.Body != "" {
+			dst.Segments = append(dst.Segments, internal.Segment{Type: internal.SegText, Text: content.Body})
+		} else {
+			dst.Segments = append(dst.Segments, internal.Segment{Type: internal.SegText, Text: fmt.Sprintf("[Matrix 消息类型 %s]", content.MsgType)})
+		}
+	}
+}
+
+// handleSticker 将贴纸事件映射为图片或文本事件。
+func (m *Matrix) handleSticker(ctx context.Context, src *event.Event, dst *internal.Event) {
+	content := src.Content.AsMessage()
+	if content == nil {
+		return
+	}
+	dst.ID, dst.Type, dst.Sender = src.ID.String(), internal.TypeMessage, m.buildSender(ctx, src.Sender, src.RoomID)
+	if content.File != nil {
+		dst.Segments = []internal.Segment{{
+			Type:  internal.SegText,
+			Text:  fmt.Sprintf("[Matrix 加密贴纸] %s", content.GetFileName()),
+			Extra: internal.Properties{"encrypted": true, "matrix_file": matrixValue(content.File), "sticker": true},
 		}}
+		return
 	}
+	if content.URL == "" {
+		dst.Segments = []internal.Segment{{
+			Type:  internal.SegText,
+			Text:  fmt.Sprintf("[Matrix 贴纸不可用] %s", content.GetFileName()),
+			Extra: internal.Properties{"sticker": true},
+		}}
+		return
+	}
+	file := &internal.FileInfo{URL: m.mxcToURL(string(content.URL)), Name: content.Body}
+	if content.Info != nil {
+		file.Size = int64(content.Info.Size)
+		file.MimeType = content.Info.MimeType
+		file.Width = content.Info.Width
+		file.Height = content.Info.Height
+	}
+	dst.Segments = []internal.Segment{{Type: internal.SegImage, File: file, Extra: internal.Properties{"sticker": true}}}
 }
 
-// handleRedaction 处理 Matrix 撤回事件
-// 转换为内部通知事件
-// 参数:
-//   - evt: Matrix 撤回事件
-func (m *Matrix) handleRedaction(evt *event.Event) {
-	e := &internal.Event{
-		ID:   evt.ID.String(),
-		Kind: internal.Note,
-		Time: time.UnixMilli(evt.Timestamp),
-		Plat: m.Name(),
-		Room: evt.RoomID.String(),
-		User: evt.Sender.String(),
-		Ref:  evt.Redacts.String(), // 被撤回的消息 ID
-		Extra: internal.Props{
-			"subtype": internal.Revoke,
-		},
+// handleRoomName 在房间名称变更时发出通知。
+func (m *Matrix) handleRoomName(ctx context.Context, src *event.Event, dst *internal.Event) {
+	content := src.Content.AsRoomName()
+	if content == nil {
+		return
 	}
-	e.Segs = []internal.Seg{{Kind: "text", Raw: internal.Props{"txt": "撤回消息"}}}
-
-	m.router.Handle(context.Background(), e)
+	text := "Matrix 房间名称已清除"
+	if content.Name != "" {
+		text = fmt.Sprintf("Matrix 房间名称变更为 %s", content.Name)
+	}
+	m.setNotice(ctx, src, dst, text)
+	dst.Extra["room_name"] = content.Name
 }
 
-// stripFallback 去除 Matrix 回复消息的引用部分
-// Matrix 回复消息包含被回复消息的引用文本（以 '>' 开头）
-// 参数:
-//   - s: 原始消息文本
-//
-// 返回:
-//   - string: 去除引用后的文本
+// handleRoomTopic 在房间主题变更时发出通知。
+func (m *Matrix) handleRoomTopic(ctx context.Context, src *event.Event, dst *internal.Event) {
+	content := src.Content.AsTopic()
+	if content == nil {
+		return
+	}
+	text := "Matrix 房间主题已清除"
+	if content.Topic != "" {
+		text = fmt.Sprintf("Matrix 房间主题变更为 %s", content.Topic)
+	}
+	m.setNotice(ctx, src, dst, text)
+	dst.Extra["room_topic"] = content.Topic
+}
+
+// handleRoomAvatar 在房间头像变更时发出通知。
+func (m *Matrix) handleRoomAvatar(ctx context.Context, src *event.Event, dst *internal.Event) {
+	content := src.Content.AsRoomAvatar()
+	if content == nil {
+		return
+	}
+	text := "Matrix 房间头像已清除"
+	if content.MSC3414File != nil {
+		text = "Matrix 房间头像已更新（加密附件）"
+		dst.Extra["encrypted_avatar"] = matrixValue(content.MSC3414File)
+	} else if content.URL != "" {
+		text = "Matrix 房间头像已更新"
+		dst.Extra["room_avatar"] = m.mxcToURL(string(content.URL))
+	}
+	m.setNotice(ctx, src, dst, text)
+}
+
+// handleUnknown 对不支持的房间事件发出通用通知。
+func (m *Matrix) handleUnknown(ctx context.Context, src *event.Event, dst *internal.Event) {
+	if src.RoomID == "" {
+		return
+	}
+	m.setNotice(ctx, src, dst, fmt.Sprintf("[Matrix 事件 %s]", src.Type.Type))
+}
+
+// setNotice 将事件填充为由 matrix 发送者发出的文本通知。
+func (m *Matrix) setNotice(ctx context.Context, src *event.Event, dst *internal.Event, text string) {
+	dst.ID = src.ID.String()
+	dst.Type = internal.TypeNotice
+	dst.Sender = m.buildSender(ctx, src.Sender, src.RoomID)
+	dst.Segments = []internal.Segment{{Type: internal.SegText, Text: text}}
+}
+
+// matrixValue 将值经 JSON 往返转换为普通表示。
+func matrixValue(value any) any {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return nil
+	}
+	var result any
+	if err = json.Unmarshal(data, &result); err != nil {
+		return nil
+	}
+	return result
+}
+
+// handleMember 在成员变动时发出描述性通知。
+func (m *Matrix) handleMember(ctx context.Context, src *event.Event, dst *internal.Event) {
+	content := src.Content.AsMember()
+	if content == nil {
+		return
+	}
+	dst.ID, dst.Type, dst.Sender = src.ID.String(), internal.TypeNotice, m.buildSender(ctx, src.Sender, src.RoomID)
+	target := "成员"
+	if src.StateKey != nil && *src.StateKey != "" {
+		target = *src.StateKey
+	}
+	dst.Segments = []internal.Segment{{Type: internal.SegText, Text: fmt.Sprintf("%s 状态变更为 %s", target, content.Membership)}}
+	dst.Extra["membership"] = string(content.Membership)
+}
+
+// handleRedaction 将撤销事件映射为表情回应移除或 revoke 事件。
+func (m *Matrix) handleRedaction(ctx context.Context, src *event.Event, dst *internal.Event) {
+	redactedID := src.Redacts.String()
+	if reaction, ok := m.loadReaction(ctx, src.RoomID, id.EventID(redactedID)); ok {
+		sender := reaction.sender
+		dst.Type = internal.TypeReaction
+		dst.ID = src.ID.String()
+		dst.RefID = reaction.target
+		dst.Sender = &sender
+		dst.Segments = []internal.Segment{{
+			Type:  internal.SegReaction,
+			ID:    redactedID,
+			Text:  reaction.key,
+			Extra: internal.Properties{"remove": true},
+		}}
+		return
+	}
+	dst.Type = internal.TypeRevoke
+	dst.ID = src.ID.String()
+	dst.RefID = redactedID
+	dst.Sender = m.buildSender(ctx, src.Sender, src.RoomID)
+}
+
+// loadReaction 解析撤销事件背后缓存或拉取的表情回应。
+func (m *Matrix) loadReaction(ctx context.Context, roomID id.RoomID, eventID id.EventID) (cachedReaction, bool) {
+	if cached, ok := m.cache.LoadAndDelete("reaction_" + eventID.String()); ok {
+		return cached.(cachedReaction), true
+	}
+	if m.as == nil {
+		return cachedReaction{}, false
+	}
+	source, err := m.as.BotIntent().GetEvent(ctx, roomID, eventID)
+	if err != nil || source == nil || source.Type != event.EventReaction {
+		return cachedReaction{}, false
+	}
+	if source.Content.Parsed == nil {
+		if err := source.Content.ParseRaw(source.Type); err != nil {
+			return cachedReaction{}, false
+		}
+	}
+	content := source.Content.AsReaction()
+	if content == nil || content.RelatesTo.EventID == "" || content.RelatesTo.Key == "" {
+		return cachedReaction{}, false
+	}
+	sender := m.buildSender(ctx, source.Sender, roomID)
+	return cachedReaction{
+		target: content.RelatesTo.EventID.String(),
+		key:    content.RelatesTo.Key,
+		sender: *sender,
+	}, true
+}
+
+// buildSender 使用缓存的成员名称和头像构建发送者。
+func (m *Matrix) buildSender(ctx context.Context, userID id.UserID, roomID id.RoomID) *internal.Sender {
+	sender := &internal.Sender{
+		ID:   userID.String(),
+		Type: internal.SenderUser,
+	}
+
+	key := "member_" + userID.String()
+	if val, ok := m.cache.Load(key); ok {
+		info := val.(map[string]string)
+		sender.Name = info["name"]
+		sender.Avatar = info["avatar"]
+		return sender
+	}
+
+	if m.as == nil {
+		sender.Name = userID.String()
+		return sender
+	}
+	member := m.as.BotIntent().Member(ctx, roomID, userID)
+	if member != nil {
+		sender.Name = member.Displayname
+		if sender.Name == "" {
+			sender.Name = userID.String()
+		}
+		sender.Avatar = m.mxcToURL(string(member.AvatarURL))
+
+		m.cache.Store(key, map[string]string{
+			"name":   sender.Name,
+			"avatar": sender.Avatar,
+		})
+	} else {
+		sender.Name = userID.String()
+	}
+
+	return sender
+}
+
+// stripFallback 移除回复正文中的引用回退前缀。
 func stripFallback(s string) string {
 	if len(s) > 0 && s[0] == '>' {
-		// 查找引用部分的结束（双换行符）
-		if idx := len(s); idx > 0 {
-			for i := 0; i < len(s)-1; i++ {
-				if s[i] == '\n' && s[i+1] == '\n' {
-					if i+2 < len(s) {
-						return s[i+2:] // 返回引用后的内容
-					}
-					return ""
-				}
-			}
+		parts := strings.SplitN(s, "\n\n", 2)
+		if len(parts) > 1 {
+			return parts[1]
 		}
 	}
 	return s
-}
-
-// mxcToURL 将 Matrix MXC URI 转换为 HTTP URL
-// 参数:
-//   - mxc: MXC URI (mxc://服务器/媒体ID)
-//
-// 返回:
-//   - string: HTTP URL 或原始 MXC（如果格式不正确）
-func (m *Matrix) mxcToURL(mxc string) string {
-	if len(mxc) > 6 && mxc[:6] == "mxc://" {
-		uri, err := id.ParseContentURI(mxc)
-		if err != nil {
-			slog.Warn("Matrix 解析MXC URI失败",
-				"mxc", mxc,
-				"error", err,
-			)
-			return mxc
-		}
-		// 构建媒体下载 URL
-		httpURL := fmt.Sprintf("https://%s/_matrix/media/v3/download/%s/%s", m.cfg.ServerDomain, uri.Homeserver, uri.FileID)
-		slog.Debug("Matrix MXC转HTTP URL",
-			"mxc", mxc,
-			"homeserver", uri.Homeserver,
-			"file_id", uri.FileID,
-			"http_url", httpURL,
-			"server_domain", m.cfg.ServerDomain,
-		)
-		return httpURL
-	}
-	slog.Debug("Matrix MXC格式无效，返回原值", "mxc", mxc)
-	return mxc
 }

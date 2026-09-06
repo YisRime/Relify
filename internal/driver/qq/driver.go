@@ -3,198 +3,219 @@ package qq
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"Relify/internal"
 )
 
-// QQ 实现 QQ 平台的驱动
-// 使用 OneBot 11 协议与 QQ 客户端通信
-type QQ struct {
-	cfg    *Config          // QQ 配置
-	router *internal.Router // 消息路由器
-	client *Client          // OneBot 客户端
+const (
+	// roomGroup 群聊房间 ID 的前缀。
+	roomGroup = "grp:"
+	// roomC2C 单聊房间 ID 的前缀。
+	roomC2C = "c2c:"
+	// roomGuild 频道房间 ID 的前缀。
+	roomGuild = "ch:"
+	// roomDM 频道私信房间 ID 的前缀。
+	roomDM = "dm:"
+)
+
+// init 注册 QQ 驱动工厂。
+func init() { internal.RegisterDriver("qq", NewDriver) }
+
+// Driver 是 QQ 官方机器人平台适配器。
+type Driver struct {
+	// cfg 是解析后的驱动配置。
+	cfg *Config
+	// api 是提交事件所用的核心 API。
+	api internal.API
+	// client 是 Init 后的活跃客户端。
+	client *Client
+
+	// mu 保护驱动状态。
+	mu sync.RWMutex
+	// wg 跟踪网关 goroutine。
+	wg sync.WaitGroup
+	// cancel 取消服务上下文。
+	cancel context.CancelFunc
+	// stopDone 在停止的驱动完全排空后关闭。
+	stopDone chan struct{}
 }
 
-// NewQQ 创建新的 QQ 驱动实例
-// 参数:
-//   - props: 配置属性
-//   - router: 消息路由器
-//
-// 返回:
-//   - *QQ: QQ 驱动实例
-//   - error: 初始化错误
-func NewQQ(props internal.Props, router *internal.Router) (*QQ, error) {
-	b, _ := json.Marshal(props)
-	var cfg Config
-	if err := json.Unmarshal(b, &cfg); err != nil {
+// NewDriver 解码配置属性并校验应用凭据。
+func NewDriver(props internal.Properties) (internal.Driver, error) {
+	buf, err := json.Marshal(props)
+	if err != nil {
 		return nil, err
 	}
-	if cfg.Protocol == "" {
-		cfg.Protocol = "ws" // 默认使用 WebSocket 协议
+	cfg := &Config{IgnoreBots: true}
+	if err = json.Unmarshal(buf, cfg); err != nil {
+		return nil, err
 	}
-
-	slog.Debug("初始化 QQ 驱动",
-		"protocol", cfg.Protocol,
-		"url", cfg.URL,
-	)
-
-	q := &QQ{
-		cfg:    &cfg,
-		router: router,
+	cfg.normalize()
+	if cfg.AppID == "" || cfg.AppSecret == "" {
+		return nil, errors.New("QQ App Credentials Required")
 	}
-	q.client = NewClient(&cfg, q.handleMsg) // 创建 OneBot 客户端
-
-	slog.Info("QQ 驱动初始化完成")
-
-	return q, nil
+	return &Driver{cfg: cfg}, nil
 }
 
-// Name 返回驱动名称
-func (q *QQ) Name() string { return "qq" }
+// Init 获取机器人身份并启动网关。
+func (d *Driver) Init(ctx context.Context, api internal.API) (string, internal.RoutePolicy, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.client != nil || d.stopDone != nil {
+		return "", "", errors.New("QQ Driver Already Started")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
+	serviceCtx, cancel := context.WithCancel(ctx)
+	var client *Client
+	client = NewClient(d.cfg, func(eventType string, data json.RawMessage) {
+		handleEvent(serviceCtx, api, client, eventType, data)
+	})
+	d.api, d.client, d.cancel = api, client, cancel
+	fetchCtx, fetchCancel := context.WithTimeout(serviceCtx, 10*time.Second)
+	if _, err := client.FetchBotID(fetchCtx); err != nil {
+		slog.Warn("[QQ]Bot ID Fetch Failed", "err", err)
+	}
+	fetchCancel()
 
-// Route 返回路由模式（混合模式）
-// QQ 将所有桥接消息发送到同一个群组
-func (q *QQ) Route() internal.Route { return internal.RouteMix }
-
-// Start 启动 QQ 驱动
-// 参数:
-//   - ctx: 上下文
-//
-// 返回:
-//   - error: 启动错误
-func (q *QQ) Start(ctx context.Context) error {
-	go q.client.Connect(ctx) // 异步连接 OneBot 服务
-	return nil
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		if err := client.StartGateway(serviceCtx); err != nil {
+			slog.Error("[QQ]Gateway Start Failed", "err", err)
+		}
+	}()
+	return "qq", internal.PolicyMix, nil
 }
 
-// Stop 停止 QQ 驱动
-// 参数:
-//   - ctx: 上下文
-//
-// 返回:
-//   - error: 停止错误
-func (q *QQ) Stop(ctx context.Context) error {
-	q.client.Close() // 关闭客户端连接
-	return nil
-}
-
-// Info 获取 QQ 群组或用户的信息
-// 参数:
-//   - ctx: 上下文
-//   - room: 房间 ID（群号或 "p:用户QQ号"）
-//
-// 返回:
-//   - *internal.Info: 群组或用户信息
-//   - error: 获取错误
-func (q *QQ) Info(ctx context.Context, room string) (*internal.Info, error) {
-	info := &internal.Info{ID: room, Name: room}
-
-	// 检查是否为私聊
-	isPrivate := strings.HasPrefix(room, "p:")
-	realID := strings.TrimPrefix(room, "p:")
-
-	if !isPrivate {
-		// 尝试获取群组信息
-		if err := q.getGroupInfo(ctx, realID, info); err == nil {
-			return info, nil
+// Stop 停止网关并等待后台 goroutine 结束。
+func (d *Driver) Stop(ctx context.Context) error {
+	d.mu.Lock()
+	client, cancel := d.client, d.cancel
+	if client == nil {
+		done := d.stopDone
+		d.mu.Unlock()
+		if done == nil {
+			return nil
+		}
+		select {
+		case <-done:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
-
-	// 尝试获取用户信息
-	if err := q.getUserInfo(ctx, realID, info); err == nil {
-		return info, nil
+	d.client, d.cancel, d.api = nil, nil, nil
+	done := make(chan struct{})
+	d.stopDone = done
+	d.mu.Unlock()
+	cancel()
+	closeErr := client.Close(ctx)
+	go func() {
+		d.wg.Wait()
+		d.mu.Lock()
+		if d.stopDone == done {
+			d.stopDone = nil
+		}
+		d.mu.Unlock()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return closeErr
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-
-	return info, nil
 }
 
-// getGroupInfo 获取 QQ 群组信息
-// 参数:
-//   - ctx: 上下文
-//   - groupID: 群号
-//   - info: 用于填充的信息对象
-//
-// 返回:
-//   - error: 获取错误
-func (q *QQ) getGroupInfo(ctx context.Context, groupID string, info *internal.Info) error {
-	resp, err := q.client.Call(ctx, "get_group_info", map[string]any{
-		"group_id": groupID,
-		"no_cache": true, // 不使用缓存，获取最新信息
-	})
-	if err != nil {
-		return err
+// Send 将事件转发到 QQ 发送路径。
+func (d *Driver) Send(ctx context.Context, node *internal.BridgeNode, event *internal.Event) ([]internal.SendResult, error) {
+	d.mu.RLock()
+	client, api := d.client, d.api
+	d.mu.RUnlock()
+	if client == nil {
+		return nil, errors.New("QQ Driver Not Started")
 	}
-
-	var d struct {
-		Data struct {
-			GroupName string `json:"group_name"`
-			GroupID   int64  `json:"group_id"`
-		} `json:"data"`
+	if node == nil || node.RoomID == "" {
+		return nil, errors.New("QQ Target Room Empty")
 	}
-	if err := json.Unmarshal(resp, &d); err != nil || d.Data.GroupName == "" {
-		return fmt.Errorf("无效响应")
-	}
-
-	info.Name = d.Data.GroupName
-	info.Topic = fmt.Sprintf("群组: %d", d.Data.GroupID)
-	info.Avatar = fmt.Sprintf("https://p.qlogo.cn/gh/%s/%s/640", groupID, groupID) // QQ 群头像 URL
-	return nil
+	return sendEvent(ctx, client, api, node.RoomID, event)
 }
 
-// getUserInfo 获取 QQ 用户信息
-// 参数:
-//   - ctx: 上下文
-//   - userID: 用户 QQ 号
-//   - info: 用于填充的信息对象
-//
-// 返回:
-//   - error: 获取错误
-func (q *QQ) getUserInfo(ctx context.Context, userID string, info *internal.Info) error {
-	resp, err := q.client.Call(ctx, "get_stranger_info", map[string]any{
-		"user_id":  userID,
-		"no_cache": true, // 不使用缓存
-	})
-	if err != nil {
-		return err
+// GetUserInfo 返回最小化的发送者信息，并标记机器人身份。
+func (d *Driver) GetUserInfo(ctx context.Context, userID string) (*internal.Sender, error) {
+	client := d.currentClient()
+	if client == nil {
+		return nil, errors.New("QQ Driver Not Started")
 	}
-
-	var d struct {
-		Data struct {
-			Nickname string `json:"nickname"`
-			UserID   int64  `json:"user_id"`
-		} `json:"data"`
+	senderType := internal.SenderUser
+	if userID != "" && userID == client.BotID() {
+		senderType = internal.SenderBot
 	}
-	if err := json.Unmarshal(resp, &d); err != nil || d.Data.Nickname == "" {
-		return fmt.Errorf("无效响应")
-	}
-
-	info.Name = d.Data.Nickname
-	info.Topic = fmt.Sprintf("用户: %d", d.Data.UserID)
-	info.Avatar = fmt.Sprintf("https://q1.qlogo.cn/g?b=qq&nk=%s&s=640", userID) // QQ 用户头像 URL
-	info.ID = "p:" + userID                                                     // 标记为私聊
-	return nil
+	return &internal.Sender{ID: userID, Name: userID, Type: senderType}, nil
 }
 
-// Make 获取或返回目标房间 ID
-// 参数:
-//   - ctx: 上下文
-//   - info: 房间信息（混合模式下可为 nil）
-//
-// 返回:
-//   - string: 房间 ID
-//   - error: 错误
-func (q *QQ) Make(ctx context.Context, info *internal.Info) (string, error) {
-	// 如果提供了房间信息，直接返回
+// GetRoomInfo 查询频道名称，失败时回退为原始 ID。
+func (d *Driver) GetRoomInfo(ctx context.Context, roomID string) (*internal.RoomInfo, error) {
+	client := d.currentClient()
+	if client == nil {
+		return nil, errors.New("QQ Driver Not Started")
+	}
+	if kind := roomKind(roomID); kind == roomGuild || kind == roomDM {
+		var channel struct {
+			ID    string `json:"id"`
+			Name  string `json:"name"`
+			Topic string `json:"topic"`
+		}
+		if err := client.Call(ctx, http.MethodGet, "/channels/"+strings.TrimPrefix(roomID, kind), nil, &channel); err == nil && channel.Name != "" {
+			return &internal.RoomInfo{ID: roomID, Name: channel.Name, Topic: channel.Topic}, nil
+		}
+	}
+	return &internal.RoomInfo{ID: roomID, Name: roomID}, nil
+}
+
+// CreateRoom 返回规范化后的 hub 房间或给定房间 ID。
+func (d *Driver) CreateRoom(_ context.Context, info *internal.RoomInfo) (string, error) {
+	if d.cfg.HubChat != "" {
+		return normalizeHub(d.cfg.HubChat, d.cfg.HubChatType), nil
+	}
 	if info != nil && info.ID != "" {
 		return info.ID, nil
 	}
+	return "", fmt.Errorf("QQ HubChat Not Configured")
+}
 
-	// 否则使用配置中的默认群组
-	if q.cfg.Group != "" {
-		return q.cfg.Group, nil
+// normalizeHub 按配置的 hub 类型添加房间前缀。
+func normalizeHub(hub, hubType string) string {
+	if hub == "" {
+		return ""
 	}
-	return "", fmt.Errorf("需要配置'group'字段")
+	for _, prefix := range []string{roomGroup, roomC2C, roomGuild, roomDM} {
+		if strings.HasPrefix(hub, prefix) {
+			return hub
+		}
+	}
+	switch hubType {
+	case "c2c":
+		return roomC2C + hub
+	case "guild":
+		return roomGuild + hub
+	default:
+		return roomGroup + hub
+	}
+}
+
+// currentClient 在读锁下返回活跃客户端。
+func (d *Driver) currentClient() *Client {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.client
 }

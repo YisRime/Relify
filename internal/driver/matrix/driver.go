@@ -4,164 +4,186 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"sync"
 
 	"Relify/internal"
 
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/appservice"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 )
 
-// Matrix 实现 Matrix 平台的驱动
-// 使用 AppService 协议与 Matrix 服务器通信
-type Matrix struct {
-	cfg       *Config                // Matrix 配置
-	router    *internal.Router       // 消息路由器
-	as        *appservice.AppService // AppService 实例
-	botUserID id.UserID              // Bot 用户 ID
-	cache     sync.Map               // 缓存（用于存储用户信息、Ghost 配置等）
+// init 注册 matrix 驱动工厂。
+func init() {
+	internal.RegisterDriver("matrix", NewMatrix)
 }
 
-// NewMatrix 创建新的 Matrix 驱动实例
-// 参数:
-//   - props: 配置属性
-//   - router: 消息路由器
-//
-// 返回:
-//   - *Matrix: Matrix 驱动实例
-//   - error: 初始化错误
-func NewMatrix(props internal.Props, router *internal.Router) (*Matrix, error) {
+// Matrix 是基于 mautrix appservice 构建的 matrix 平台适配器。
+type Matrix struct {
+	// cfg 是解析后的驱动配置。
+	cfg *Config
+	// api 是用于提交事件的核心 API。
+	api internal.API
+	// as 是与 homeserver 通信的 appservice 客户端。
+	as *appservice.AppService
+	// botUserID 是 appservice 机器人用户 ID。
+	botUserID id.UserID
+	// cache 缓存 ghost 资料、成员信息和表情回应负载。
+	cache sync.Map
+	// initMu 串行化 Init 和 Stop。
+	initMu sync.Mutex
+	// serveMu 保护服务状态及 ghost 资料协程的记账信息。
+	serveMu sync.Mutex
+	// server 是事务 HTTP 服务器。
+	server *http.Server
+	// serveStop 取消服务上下文。
+	serveStop context.CancelFunc
+	// serveCtx 是绑定到运行中服务器的上下文。
+	serveCtx context.Context
+	// serveWG 跟踪所有服务协程。
+	serveWG sync.WaitGroup
+}
+
+// NewMatrix 解析配置并返回一个 matrix 驱动。
+func NewMatrix(props internal.Properties) (internal.Driver, error) {
 	cfg, err := parseConfig(props)
 	if err != nil {
 		return nil, err
 	}
+	return &Matrix{
+		cfg: cfg,
+	}, nil
+}
 
-	slog.Debug("初始化 Matrix 驱动",
-		"domain", cfg.Domain,
-		"server", cfg.ServerURL,
-	)
+// Init 启动 appservice 服务器并返回镜像路由策略。
+func (m *Matrix) Init(ctx context.Context, api internal.API) (string, internal.RoutePolicy, error) {
+	m.initMu.Lock()
+	defer m.initMu.Unlock()
 
-	m := &Matrix{
-		cfg:    cfg,
-		router: router,
+	m.serveMu.Lock()
+	running := m.serveStop != nil
+	m.serveMu.Unlock()
+	if running {
+		return "", "", fmt.Errorf("Matrix Driver Already Started")
 	}
+	m.api = api
 
-	// 初始化 AppService 客户端
+	slog.Debug("[Matrix]Driver Initializing", "domain", m.cfg.Domain, "server", m.cfg.APIURL)
+
 	if err := m.initClient(); err != nil {
-		return nil, err
+		return "", "", err
 	}
 
-	slog.Info("Matrix 驱动初始化完成",
-		"bot_user_id", m.botUserID,
-	)
+	if err := m.startServe(ctx); err != nil {
+		return "", "", err
+	}
 
-	return m, nil
+	slog.Info("[Matrix]Driver Initialized", "bot_user_id", m.botUserID)
+
+	return "matrix", internal.PolicyMirror, nil
 }
 
-// Name 返回驱动名称
-func (m *Matrix) Name() string { return "matrix" }
-
-// Route 返回路由模式（镜像模式）
-// Matrix 为每个桥接创建独立的房间
-func (m *Matrix) Route() internal.Route { return internal.RouteMirror }
-
-// Start 启动 Matrix 驱动
-// 参数:
-//   - ctx: 上下文
-//
-// 返回:
-//   - error: 启动错误
-func (m *Matrix) Start(ctx context.Context) error {
-	return m.startServe(ctx)
-}
-
-// Stop 停止 Matrix 驱动
-// 参数:
-//   - ctx: 上下文
-//
-// 返回:
-//   - error: 停止错误
+// Stop 停止 HTTP 服务器并等待所有服务协程结束。
 func (m *Matrix) Stop(ctx context.Context) error {
+	m.initMu.Lock()
+	defer m.initMu.Unlock()
 	return m.stopServe(ctx)
 }
 
-// Info 获取 Matrix 房间的信息
-// 参数:
-//   - ctx: 上下文
-//   - room: 房间 ID
-//
-// 返回:
-//   - *internal.Info: 房间信息
-//   - error: 获取错误
-func (m *Matrix) Info(ctx context.Context, room string) (*internal.Info, error) {
-	rid := id.RoomID(room)
-	info := &internal.Info{ID: room, Name: room}
+// requireRunning 在驱动未处于服务状态时返回错误。
+func (m *Matrix) requireRunning() error {
+	m.serveMu.Lock()
+	defer m.serveMu.Unlock()
+	if m.as == nil || m.serveStop == nil || m.serveCtx == nil || m.serveCtx.Err() != nil {
+		return fmt.Errorf("Matrix Driver Not Started")
+	}
+	return nil
+}
 
-	slog.Debug("Matrix 获取房间信息", "room_id", room)
+// GetUserInfo 为 matrix 用户 ID 返回一个最小化的发送者。
+func (m *Matrix) GetUserInfo(ctx context.Context, userID string) (*internal.Sender, error) {
+	return &internal.Sender{
+		ID:   userID,
+		Name: userID,
+		Type: internal.SenderUser,
+	}, nil
+}
 
-	// 获取房间名称
+// GetRoomInfo 通过机器人 intent 获取房间名称和头像。
+func (m *Matrix) GetRoomInfo(ctx context.Context, roomID string) (*internal.RoomInfo, error) {
+	if err := m.requireRunning(); err != nil {
+		return nil, err
+	}
+	rid := id.RoomID(roomID)
+	info := &internal.RoomInfo{ID: roomID, Name: roomID}
+
 	var nameRes struct{ Name string }
-	if err := m.as.BotIntent().StateEvent(ctx, rid, event.StateRoomName, "", &nameRes); err != nil {
-		slog.Warn("Matrix 获取房间名称失败",
-			"room_id", room,
-			"error", err,
-		)
-	} else if nameRes.Name != "" {
+	if err := m.as.BotIntent().StateEvent(ctx, rid, event.StateRoomName, "", &nameRes); err == nil && nameRes.Name != "" {
 		info.Name = nameRes.Name
-		slog.Debug("Matrix 获取房间名称成功",
-			"room_id", room,
-			"name", nameRes.Name,
-		)
-	} else {
-		slog.Debug("Matrix 房间名称为空", "room_id", room)
 	}
 
-	// 获取房间头像
 	var avatarRes struct {
 		Url string `json:"url"`
 	}
-	if err := m.as.BotIntent().StateEvent(ctx, rid, event.StateRoomAvatar, "", &avatarRes); err != nil {
-		slog.Warn("Matrix 获取房间头像失败",
-			"room_id", room,
-			"error", err,
-		)
-	} else if avatarRes.Url != "" {
-		slog.Debug("Matrix 获取房间头像成功",
-			"room_id", room,
-			"mxc", avatarRes.Url,
-		)
-		info.Avatar = m.mxcToURL(avatarRes.Url) // 转换 mxc:// 为 HTTP URL
-		slog.Debug("Matrix 房间头像URL转换",
-			"room_id", room,
-			"mxc", avatarRes.Url,
-			"http_url", info.Avatar,
-		)
-	} else {
-		slog.Debug("Matrix 房间头像为空", "room_id", room)
+	if err := m.as.BotIntent().StateEvent(ctx, rid, event.StateRoomAvatar, "", &avatarRes); err == nil && avatarRes.Url != "" {
+		info.Avatar = m.mxcToURL(avatarRes.Url)
 	}
-
-	slog.Debug("Matrix 房间信息获取完成",
-		"room_id", room,
-		"name", info.Name,
-		"avatar", info.Avatar,
-	)
 
 	return info, nil
 }
 
-// Make 创建新的 Matrix 房间
-// 参数:
-//   - ctx: 上下文
-//   - info: 房间信息（必需，用于镜像模式）
-//
-// 返回:
-//   - string: 创建的房间 ID
-//   - error: 创建错误
-func (m *Matrix) Make(ctx context.Context, info *internal.Info) (string, error) {
+// CreateRoom 创建一个可带别名和头像的私密房间。
+func (m *Matrix) CreateRoom(ctx context.Context, info *internal.RoomInfo) (string, error) {
 	if info == nil {
-		return "", fmt.Errorf("镜像模式需要info参数")
+		return "", fmt.Errorf("Room Info Empty")
 	}
-	roomID, err := m.createRoom(ctx, info)
-	return roomID, err
+	if err := m.requireRunning(); err != nil {
+		return "", err
+	}
+
+	req := &mautrix.ReqCreateRoom{
+		Name:            info.Name,
+		Topic:           info.Topic,
+		Visibility:      "private",
+		CreationContent: map[string]any{"m.federate": true},
+	}
+
+	safeName := m.sanitize(info.Name)
+	if safeName != "" {
+		req.RoomAliasName = fmt.Sprintf("%s%s", m.cfg.AppService.Namespace, safeName)
+	}
+
+	if info.Avatar != "" {
+		mxc, err := m.uploadFromURL(ctx, m.as.BotIntent(), info.Avatar, "")
+		if err == nil && mxc != "" {
+			req.InitialState = []*event.Event{{
+				Type:     event.StateRoomAvatar,
+				StateKey: func(s string) *string { return &s }(""),
+				Content: event.Content{
+					Parsed: &event.RoomAvatarEventContent{URL: id.ContentURIString(mxc)},
+				},
+			}}
+		}
+	}
+
+	resp, err := m.as.BotIntent().CreateRoom(ctx, req)
+	if err != nil {
+		if req.RoomAliasName != "" {
+			req.RoomAliasName = ""
+			resp, err = m.as.BotIntent().CreateRoom(ctx, req)
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+
+	if m.cfg.AutoInvite != "" {
+		m.as.BotIntent().InviteUser(ctx, resp.RoomID, &mautrix.ReqInviteUser{
+			UserID: id.UserID(m.cfg.AutoInvite),
+		})
+	}
+
+	return resp.RoomID.String(), nil
 }

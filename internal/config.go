@@ -7,9 +7,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// LoadConfig 从指定的文件路径读取并解析配置信息。
-// 它首先读取文件内容，然后使用 YAML 解析器将其反序列化为 Config 结构体。
-// 如果文件读取失败或 YAML 格式不正确，将返回错误。
+// LoadConfig 读取并解析给定路径的 YAML 配置。
 func LoadConfig(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -22,17 +20,15 @@ func LoadConfig(path string) (*Config, error) {
 	return config, nil
 }
 
-// Check 验证当前配置对象的完整性和业务逻辑正确性。
-// 特别是在 Hub 模式下，它会检查指定的中心平台（Hub）是否存在且已启用。
+// Check 校验 hub 模式下 hub 平台已配置且已启用。
 func (c *Config) Check() error {
 	if pc, ok := c.Platforms[c.Hub]; c.Mode == "hub" && (!ok || !pc.Enabled) {
-		return fmt.Errorf("中心平台未配置: %s", c.Hub)
+		return fmt.Errorf("Hub Platform Not Configured: %s", c.Hub)
 	}
 	return nil
 }
 
-// SaveConfig 将配置结构体序列化为 YAML 格式并保存到指定路径。
-// 保存的文件权限将被设置为 0644 (所有者可读写，组和其他人只读)。
+// SaveConfig 将配置序列化为 YAML 并写入给定路径。
 func SaveConfig(path string, config *Config) error {
 	data, err := yaml.Marshal(config)
 	if err != nil {
@@ -41,37 +37,81 @@ func SaveConfig(path string, config *Config) error {
 	return os.WriteFile(path, data, 0644)
 }
 
-// DefaultConfig 生成并返回应用程序的默认配置实例。
-// 默认配置包含：
-// - LogLevel: "info"
-// - Mode: "hub" (中心化模式)
-// - RetentDay: 7 (消息映射保留7天)
-// - 预置了 "qq" 和 "matrix" 平台的示例配置。
+// DefaultConfig 构建内置配置，为每个受支持的平台各生成一条配置项。
 func DefaultConfig() *Config {
 	return &Config{
 		LogLevel:  "info",
 		Mode:      "hub",
 		Hub:       "matrix",
-		RetentDay: 7, // 默认保留7天数据
+		RetentDay: 7,
 		Platforms: map[string]PlatformConfig{
-			"qq": {
-				Driver: "qq", Enabled: true,
+			"onebot": {
+				Driver: "onebot", Enabled: true,
 				Config: Properties{
-					"protocol": "ws",
-					"url":      "ws://localhost:3001",
+					"address":      "ws://localhost:3001",
+					"access_token": "",
+					"hub_chat":     "",
+					"listen":       "",
+				},
+			},
+			"milky": {
+				Driver: "milky", Enabled: false,
+				Config: Properties{
+					"api_url":         "http://localhost:3000",
+					"access_token":    "",
+					"event_transport": "websocket",
+					"listen":          "",
+					"hub_chat":        "",
 				},
 			},
 			"matrix": {
 				Driver: "matrix", Enabled: true,
 				Config: Properties{
-					"server_url": "http://localhost:8448",
-					"domain":     "localhost",
+					"api_url": "http://localhost:8448",
+					"domain":  "localhost",
 					"appservice": Properties{
 						"id":        "relify",
 						"token":     "relify",
 						"namespace": "relify_",
 						"listen":    "http://localhost:6168",
 					},
+				},
+			},
+			"telegram": {
+				Driver: "telegram", Enabled: false,
+				Config: Properties{
+					"token":        "",
+					"api_url":      "https://api.telegram.org",
+					"poll_timeout": 30,
+					"hub_chat":     "",
+				},
+			},
+			"kook": {
+				Driver: "kook", Enabled: false,
+				Config: Properties{
+					"token":       "",
+					"api_url":     "https://www.kookapp.cn/api/v3",
+					"hub_chat":    "",
+					"ignore_bots": true,
+				},
+			},
+			"discord": {
+				Driver: "discord", Enabled: false,
+				Config: Properties{
+					"token":       "",
+					"api_url":     "https://discord.com/api",
+					"hub_chat":    "",
+					"ignore_bots": true,
+				},
+			},
+			"qq": {
+				Driver: "qq", Enabled: false,
+				Config: Properties{
+					"app_id":        "",
+					"app_secret":    "",
+					"api_url":       "https://api.sgroup.qq.com",
+					"hub_chat":      "",
+					"hub_chat_type": "group",
 				},
 			},
 		},

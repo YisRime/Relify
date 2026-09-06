@@ -12,138 +12,143 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// Operation 定义了在数据库事务上下文中执行的函数签名。
-// 所有的写操作都应封装为此类型，以便通过 worker 进行批量处理。
+// Operation 是在单个批量事务中执行的数据库写操作。
 type Operation func(*sql.Tx) error
 
-// Store 负责应用程序的数据持久化存储管理。
-// 它使用 SQLite 作为后端数据库，并实现了以下特性：
-// - 基于通道的异步写操作队列。
-// - 批量事务提交以优化 I/O 性能。
-// - 内存缓存 (TTL Cache) 用于加速热点数据读取。
-// - 启动时的数据预热。
+// Store 通过排队的批量写入和内存缓存持久化桥接组和消息映射。
 type Store struct {
-	db         *sql.DB
-	cache      *ttlcache.Cache[string, *BridgeGroup]
+	// db 是 SQLite 数据库句柄。
+	db *sql.DB
+
+	// cache 按平台和房间 ID 缓存桥接组。
+	cache *ttlcache.Cache[string, *BridgeGroup]
+
+	// mappings 缓存消息映射，使读取不命中数据库。
+	mappings sync.Map
+
+	// operations 是存放待执行写操作的排队通道。
 	operations chan Operation
-	stopChan   chan struct{}
-	waitGroup  sync.WaitGroup
+
+	// stopChan 通知后台工作协程和清理循环退出。
+	stopChan chan struct{}
+
+	// waitGroup 跟踪后台工作 goroutine。
+	waitGroup sync.WaitGroup
 }
 
-// NewStore 初始化并返回一个新的 Store 实例。
-// 该函数会执行以下操作：
-// 1. 打开 SQLite 数据库连接并配置 WAL 模式。
-// 2. 创建必要的数据表和索引 (bridges, mappings)。
-// 3. 启动后台 worker 协程用于处理写操作。
-// 4. 启动后台定时任务用于清理过期的消息映射。
-// 5. 执行缓存预热。
+// mappingEntry 是单条消息映射的缓存形式。
+type mappingEntry struct {
+	// id 是最近映射的目标消息 ID。
+	id string
+
+	// timestamp 是用于保留清理的写入时间。
+	timestamp int64
+}
+
+// NewStore 打开 SQLite 数据库，创建表结构并启动后台工作协程。
 func NewStore(path string, retentionDays int) (*Store, error) {
 	db, err := sql.Open("sqlite", fmt.Sprintf("%s?_journal=WAL&_timeout=5000", path))
 	if err != nil {
 		return nil, err
 	}
-
 	queries := []string{
 		`CREATE TABLE IF NOT EXISTS bridges (
-			id INTEGER, 
-			platform TEXT, 
-			room_id TEXT, 
-			config TEXT, 
+			id INTEGER,
+			platform TEXT,
+			room_id TEXT,
+			config TEXT,
 			PRIMARY KEY (platform, room_id)
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_bridge_id ON bridges(id)`,
 		`CREATE TABLE IF NOT EXISTS mappings (
-			src_platform TEXT, 
-			src_msg_id TEXT, 
-			dst_platform TEXT, 
-			dst_msg_id TEXT, 
-			bridge_id INTEGER, 
-			timestamp INTEGER, 
+			src_platform TEXT,
+			src_msg_id TEXT,
+			dst_platform TEXT,
+			dst_msg_id TEXT,
+			bridge_id INTEGER,
+			timestamp INTEGER,
 			PRIMARY KEY (src_platform, src_msg_id, dst_platform, dst_msg_id)
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_mapping_time ON mappings(timestamp)`,
 	}
-
 	for _, q := range queries {
 		if _, err := db.Exec(q); err != nil {
 			db.Close()
 			return nil, err
 		}
 	}
-
-	// 初始化泛型缓存
 	cache := ttlcache.New(
 		ttlcache.WithDisableTouchOnHit[string, *BridgeGroup](),
 	)
-
 	store := &Store{
 		db:         db,
 		cache:      cache,
 		operations: make(chan Operation, 2000),
 		stopChan:   make(chan struct{}),
 	}
-
 	if err := store.preload(); err != nil {
-		slog.Warn("缓存预热失败", "err", err)
+		slog.Warn("Cache Preload Failed", "err", err)
 	}
-
 	store.waitGroup.Add(1)
 	go store.worker()
-
 	go func() {
 		ticker := time.NewTicker(1 * time.Hour)
-		for range ticker.C {
-			expireTime := time.Now().Add(time.Duration(-retentionDays) * 24 * time.Hour).Unix()
-			store.PushOperation(func(tx *sql.Tx) error {
-				_, err := tx.Exec("DELETE FROM mappings WHERE timestamp < ?", expireTime)
-				return err
-			})
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				expireTime := time.Now().Add(time.Duration(-retentionDays) * 24 * time.Hour).Unix()
+				store.PushOperation(func(tx *sql.Tx) error {
+					_, err := tx.Exec("DELETE FROM mappings WHERE timestamp < ?", expireTime)
+					return err
+				})
+				store.mappings.Range(func(key, value any) bool {
+					if value.(mappingEntry).timestamp < expireTime {
+						store.mappings.Delete(key)
+					}
+					return true
+				})
+			case <-store.stopChan:
+				return
+			}
 		}
 	}()
-
 	return store, nil
 }
 
-// preload 从数据库加载所有的桥接配置 (bridges) 并填充到内存缓存中。
-// 这可以减少运行时的数据库查询频率，提高路由匹配速度。
+// preload 将数据库中的所有桥接组加载到内存缓存。
 func (s *Store) preload() error {
 	rows, err := s.db.Query("SELECT id, platform, room_id, config FROM bridges")
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-
 	tempMap := make(map[int64]*BridgeGroup)
-
 	for rows.Next() {
 		var id int64
 		var p, r, c string
 		if err := rows.Scan(&id, &p, &r, &c); err != nil {
 			continue
 		}
-
 		node := BridgeNode{Platform: p, RoomID: r}
 		if c != "" {
 			json.Unmarshal([]byte(c), &node.Config)
 		}
-
 		if _, ok := tempMap[id]; !ok {
 			tempMap[id] = &BridgeGroup{ID: id}
 		}
 		tempMap[id].Nodes = append(tempMap[id].Nodes, node)
 	}
-
 	for _, group := range tempMap {
 		for _, node := range group.Nodes {
 			s.cache.Set(node.Platform+":"+node.RoomID, group, ttlcache.NoTTL)
 		}
 	}
-	slog.Info("缓存预热完成", "bridge_count", len(tempMap))
+	slog.Info("Cache Preloaded", "bridge_count", len(tempMap))
 	return nil
 }
 
-// Close 优雅地关闭 Store。
-// 它会停止缓存，关闭 worker 通道，等待所有待处理的写操作完成，最后关闭数据库连接。
+// Close 刷新待写入操作，等待工作协程结束并关闭数据库。
 func (s *Store) Close() error {
 	s.cache.Stop()
 	close(s.stopChan)
@@ -151,14 +156,12 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
-// worker 是一个后台协程，负责从操作队列中提取请求并批量执行。
-// 它会在累积一定数量的操作或达到时间间隔后，在一个数据库事务中提交这些操作。
+// worker 将排队的写操作批量合并为单个事务执行。
 func (s *Store) worker() {
 	defer s.waitGroup.Done()
 	batch := make([]Operation, 0, 100)
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
-
 	executeBatch := func() {
 		if len(batch) == 0 {
 			return
@@ -166,18 +169,17 @@ func (s *Store) worker() {
 		if tx, err := s.db.Begin(); err == nil {
 			for _, op := range batch {
 				if err := op(tx); err != nil {
-					slog.Error("执行事务失败", "err", err)
+					slog.Error("Transaction Execute Failed", "err", err)
 				}
 			}
 			if err := tx.Commit(); err != nil {
-				slog.Error("提交事务失败", "err", err)
+				slog.Error("Transaction Commit Failed", "err", err)
 			}
 		} else {
-			slog.Error("开启事务失败", "err", err)
+			slog.Error("Transaction Begin Failed", "err", err)
 		}
 		batch = batch[:0]
 	}
-
 	for {
 		select {
 		case op := <-s.operations:
@@ -194,19 +196,18 @@ func (s *Store) worker() {
 	}
 }
 
-// PushOperation 将一个数据库写操作添加到异步处理队列中。
-// 该操作是非阻塞的，除非队列已满。
+// PushOperation 将一个写操作入队以便异步执行。
 func (s *Store) PushOperation(op Operation) {
 	s.operations <- op
 }
 
-// SaveMapping 异步保存源消息 ID 与目标消息 ID 之间的映射关系。
-// 用于后续的消息引用（如回复）或撤回操作。
+// SaveMapping 记录源消息与其目标消息之间的映射。
 func (s *Store) SaveMapping(srcPlat, srcMsgID, dstPlat string, dstMsgIDs []string, bridgeID int64) {
 	if len(dstMsgIDs) == 0 {
 		return
 	}
 	ts := time.Now().Unix()
+	s.mappings.Store(mappingCacheKey(srcPlat, srcMsgID, dstPlat), mappingEntry{id: dstMsgIDs[len(dstMsgIDs)-1], timestamp: ts})
 	s.PushOperation(func(tx *sql.Tx) error {
 		for _, dstMsgID := range dstMsgIDs {
 			_, _ = tx.Exec(
@@ -218,19 +219,34 @@ func (s *Store) SaveMapping(srcPlat, srcMsgID, dstPlat string, dstMsgIDs []strin
 	})
 }
 
-// FindMapping 根据源平台、源消息 ID 和目标平台，查找对应的目标消息 ID。
-// 返回目标消息 ID 和一个布尔值（表示是否找到）。
+// FindMapping 返回由源消息 ID 映射得到的目标消息 ID。
 func (s *Store) FindMapping(srcPlat, srcMsgID, dstPlat string) (string, bool) {
+	cacheKey := mappingCacheKey(srcPlat, srcMsgID, dstPlat)
+	if cached, ok := s.mappings.Load(cacheKey); ok {
+		return cached.(mappingEntry).id, true
+	}
 	var dstMsgID string
-	err := s.db.QueryRow(
-		"SELECT dst_msg_id FROM mappings WHERE src_platform=? AND src_msg_id=? AND dst_platform=? ORDER BY rowid DESC LIMIT 1",
-		srcPlat, srcMsgID, dstPlat,
-	).Scan(&dstMsgID)
-	return dstMsgID, err == nil
+	var timestamp int64
+	query := func(src, dst string) error {
+		return s.db.QueryRow(
+			"SELECT dst_msg_id, timestamp FROM mappings WHERE src_platform=? AND src_msg_id=? AND dst_platform=? ORDER BY rowid DESC LIMIT 1",
+			src, srcMsgID, dst,
+		).Scan(&dstMsgID, &timestamp)
+	}
+	err := query(srcPlat, dstPlat)
+	if err == nil {
+		s.mappings.Store(cacheKey, mappingEntry{id: dstMsgID, timestamp: timestamp})
+		return dstMsgID, true
+	}
+	return "", false
 }
 
-// GetBridge 从缓存中检索指定平台和房间所属的桥接组信息。
-// 如果缓存未命中，返回 nil。
+// mappingCacheKey 为映射三元组构建 sync.Map 的键。
+func mappingCacheKey(srcPlat, srcMsgID, dstPlat string) string {
+	return srcPlat + "\x00" + srcMsgID + "\x00" + dstPlat
+}
+
+// GetBridge 返回某平台房间所属的桥接组。
 func (s *Store) GetBridge(platform, roomID string) *BridgeGroup {
 	if item := s.cache.Get(platform + ":" + roomID); item != nil {
 		return item.Value()
@@ -238,32 +254,27 @@ func (s *Store) GetBridge(platform, roomID string) *BridgeGroup {
 	return nil
 }
 
-// CreateBridge 在数据库中注册一个新的桥接组，并同步更新内存缓存。
-// 该操作在事务中执行，确保数据一致性。
+// CreateBridge 插入新的桥接组并为其每个节点建立缓存。
 func (s *Store) CreateBridge(nodes []BridgeNode) (*BridgeGroup, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-
 	bridgeID := time.Now().UnixNano()
 	group := &BridgeGroup{ID: bridgeID, Nodes: nodes}
-
 	for _, node := range nodes {
 		bytes, _ := json.Marshal(node.Config)
-		if _, err := tx.Exec("INSERT INTO bridges (id, platform, room_id, config) VALUES (?, ?, ?, ?)", bridgeID, node.Platform, node.RoomID, string(bytes)); err != nil {
+		query := "INSERT INTO bridges (id, platform, room_id, config) VALUES (?, ?, ?, ?)"
+		if _, err := tx.Exec(query, bridgeID, node.Platform, node.RoomID, string(bytes)); err != nil {
 			return nil, err
 		}
 	}
-
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-
 	for _, node := range nodes {
 		s.cache.Set(node.Platform+":"+node.RoomID, group, ttlcache.NoTTL)
 	}
-
 	return group, nil
 }

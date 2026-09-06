@@ -2,7 +2,8 @@ package matrix
 
 import (
 	"context"
-	"encoding/json"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"html"
 	"log/slog"
@@ -15,359 +16,312 @@ import (
 	"maunium.net/go/mautrix/id"
 )
 
-// Send 向 Matrix 发送消息
-// 根据事件类型调用相应的发送函数
-// 参数:
-//   - ctx: 上下文
-//   - node: 目标节点（包含房间 ID）
-//   - evt: 要发送的事件
-//
-// 返回:
-//   - string: Matrix 事件 ID
-//   - error: 错误信息
-func (m *Matrix) Send(ctx context.Context, node *internal.Node, evt *internal.Event) (string, error) {
-	slog.Debug("Matrix 发送事件",
-		"room", node.Room,
-		"kind", evt.Kind,
-		"user", evt.User,
-		"raw", func() string {
-			if data, err := json.Marshal(evt); err == nil {
-				return string(data)
-			}
-			return ""
-		}(),
-	)
-
-	switch evt.Kind {
-	case internal.Msg:
-		// 普通消息
-		return m.sendMessage(ctx, node.Room, evt)
-	case internal.Edit:
-		// 编辑消息
-		return m.sendEdit(ctx, node.Room, evt)
-	case internal.Note:
-		// 通知事件
-		if internal.Revoke == evt.Extra["subtype"] {
-			// 撤回消息
-			return "", m.sendRedact(ctx, node.Room, evt.Ref)
-		}
+// Send 将事件分发到与其类型匹配的发送路径。
+func (m *Matrix) Send(ctx context.Context, node *internal.BridgeNode, evt *internal.Event) ([]internal.SendResult, error) {
+	if err := m.requireRunning(); err != nil {
+		return nil, err
 	}
-	return "", nil
+	if node == nil || evt == nil {
+		return nil, fmt.Errorf("Matrix Send Target And Event Empty")
+	}
+	if evt.Type == internal.TypeMessage {
+		return m.sendMessages(ctx, node.RoomID, evt)
+	} else if evt.Type == internal.TypeEdit || evt.Type == internal.TypeNotice {
+		return m.sendMessages(ctx, node.RoomID, evt)
+	} else if evt.Type == internal.TypeReaction {
+		return m.sendReaction(ctx, node.RoomID, evt)
+	} else if evt.Type == internal.TypeRevoke {
+		return m.sendRedact(ctx, node.RoomID, evt)
+	}
+	return nil, nil
 }
 
-// getGhost 获取或创建 Ghost 用户的 Intent API
-// Ghost 用户是 AppService 为其他平台用户创建的傀儡账号
-// 参数:
-//   - evt: 原始事件（包含用户信息）
-//
-// 返回:
-//   - *appservice.IntentAPI: Ghost 用户的操作接口
-func (m *Matrix) getGhost(evt *internal.Event) *appservice.IntentAPI {
-	// 构建 Ghost 用户的本地部分: namespace_平台_用户ID
-	localpart := fmt.Sprintf("%s%s_%s", m.cfg.AppService.Namespace, evt.Plat, m.sanitize(evt.User))
-	mxid := id.NewUserID(localpart, m.cfg.Domain)
-	intent := m.as.Intent(mxid)
+// sendMessages 将文本、提及和媒体片段渲染为一条或多条 matrix 消息。
+func (m *Matrix) sendMessages(ctx context.Context, roomID string, evt *internal.Event) ([]internal.SendResult, error) {
+	intent := m.getGhost(evt.Sender, evt.Platform)
+	rid := id.RoomID(roomID)
 
-	// 缓存键包含用户名和头像信息（用于检测更新）
-	key := fmt.Sprintf("ghost_%s_%s_%s", mxid.String(), evt.Name, evt.Avatar)
+	var results []internal.SendResult
 
-	// 如果缓存中不存在，异步更新 Ghost 用户资料
-	if _, loaded := m.cache.LoadOrStore(key, true); !loaded {
-		go m.updateGhostProfile(intent, evt)
-	}
-	return intent
-}
-
-// updateGhostProfile 更新 Ghost 用户的显示名称和头像
-// 此操作异步执行，避免阻塞消息发送
-// 参数:
-//   - intent: Ghost 用户的操作接口
-//   - evt: 包含用户名称和头像的事件
-func (m *Matrix) updateGhostProfile(intent *appservice.IntentAPI, evt *internal.Event) {
-	ctx := context.Background()
-
-	slog.Debug("Matrix 开始更新Ghost用户资料",
-		"user_id", intent.UserID,
-		"name", evt.Name,
-		"avatar", evt.Avatar,
-		"platform", evt.Plat,
-		"original_user", evt.User,
-	)
-
-	// 确保用户已注册
-	if err := intent.EnsureRegistered(ctx); err != nil {
-		slog.Error("Matrix Ghost用户注册失败",
-			"user_id", intent.UserID,
-			"error", err,
-		)
-		return
-	}
-
-	// 设置显示名称
-	name := evt.Name
-	if name == "" {
-		name = evt.User // 如果没有昵称，使用用户 ID
-	}
-
-	slog.Debug("Matrix 设置显示名称",
-		"user_id", intent.UserID,
-		"name", name,
-	)
-
-	if err := intent.SetDisplayName(ctx, name); err != nil {
-		slog.Error("Matrix 设置显示名称失败",
-			"user_id", intent.UserID,
-			"name", name,
-			"error", err,
-		)
-	}
-
-	// 设置头像（如果有）
-	if evt.Avatar != "" {
-		mxc, err := m.uploadMedia(ctx, intent, evt.Avatar, "image/jpeg")
-		if err != nil {
-			slog.Error("Matrix 上传头像失败",
-				"user_id", intent.UserID,
-				"avatar_url", evt.Avatar,
-				"error", err,
-			)
-		} else if mxc == "" {
-			slog.Warn("Matrix 上传头像返回空MXC",
-				"user_id", intent.UserID,
-				"avatar_url", evt.Avatar,
-			)
-		} else {
-			avatarURI, err := id.ParseContentURI(mxc)
-			if err != nil {
-				slog.Error("Matrix 解析MXC URI失败",
-					"user_id", intent.UserID,
-					"mxc", mxc,
-					"error", err,
-				)
+	var relatesTo *event.RelatesTo
+	isEdit := evt.Type == internal.TypeEdit
+	relationUsed := false
+	if evt.RefID != "" {
+		if mappedID, ok := m.api.FindMapping(evt.Platform, evt.RefID, "matrix"); ok {
+			if isEdit {
+				relatesTo = &event.RelatesTo{Type: event.RelReplace, EventID: id.EventID(mappedID)}
 			} else {
-				slog.Debug("Matrix 设置头像URL",
-					"user_id", intent.UserID,
-					"avatar_uri", avatarURI,
-				)
-
-				if err := intent.SetAvatarURL(ctx, avatarURI); err != nil {
-					slog.Error("Matrix 设置头像URL失败",
-						"user_id", intent.UserID,
-						"avatar_uri", avatarURI,
-						"error", err,
-					)
-				}
+				relatesTo = &event.RelatesTo{InReplyTo: &event.InReplyTo{EventID: id.EventID(mappedID)}}
 			}
 		}
 	}
-}
-
-// sendMessage 发送普通消息到 Matrix 房间
-// 参数:
-//   - ctx: 上下文
-//   - roomID: 目标房间 ID
-//   - evt: 要发送的事件
-//
-// 返回:
-//   - string: Matrix 事件 ID
-//   - error: 错误信息
-func (m *Matrix) sendMessage(ctx context.Context, roomID string, evt *internal.Event) (string, error) {
-	intent := m.getGhost(evt) // 获取发送者的 Ghost 用户
-
-	// 渲染消息内容（将内部格式转换为 Matrix 格式）
-	content, err := m.renderContent(ctx, intent, evt.Segs)
-	if err != nil {
-		return "", err
+	nextRelation := func() *event.RelatesTo {
+		if relatesTo == nil {
+			return nil
+		}
+		if isEdit {
+			if relationUsed {
+				return nil
+			}
+			relationUsed = true
+		}
+		return relatesTo
 	}
 
-	// 如果是回复消息，设置关联关系
-	if evt.Ref != "" {
-		content.RelatesTo = &event.RelatesTo{
-			InReplyTo: &event.InReplyTo{EventID: id.EventID(evt.Ref)},
+	var textBuffer strings.Builder
+	var htmlBuffer strings.Builder
+	var mentionedUsers []id.UserID
+	hasText := false
+
+	flushText := func() error {
+		if !hasText {
+			return nil
+		}
+		partRelation := nextRelation()
+		content := &event.MessageEventContent{
+			MsgType:       event.MsgText,
+			Body:          textBuffer.String(),
+			Format:        event.FormatHTML,
+			FormattedBody: htmlBuffer.String(),
+			RelatesTo:     partRelation,
+		}
+		if len(mentionedUsers) > 0 {
+			content.Mentions = &event.Mentions{UserIDs: append([]id.UserID(nil), mentionedUsers...)}
+		}
+		if isEdit {
+			content.NewContent = &event.MessageEventContent{MsgType: event.MsgText, Body: content.Body, Format: content.Format, FormattedBody: content.FormattedBody}
+		}
+		resp, err := intent.SendMessageEvent(ctx, rid, event.EventMessage, content)
+		if err != nil {
+			return err
+		}
+		results = append(results, internal.SendResult{MsgID: resp.EventID.String()})
+		textBuffer.Reset()
+		htmlBuffer.Reset()
+		hasText = false
+		mentionedUsers = mentionedUsers[:0]
+		return nil
+	}
+
+	for _, seg := range evt.Segments {
+		switch seg.Type {
+		case internal.SegText:
+			textBuffer.WriteString(seg.Text)
+			htmlBuffer.WriteString(html.EscapeString(seg.Text))
+			hasText = true
+		case internal.SegMention:
+			mxid := seg.ID
+			if !strings.HasPrefix(mxid, "@") {
+				mxid = fmt.Sprintf("@%s%s_%s:%s", m.cfg.AppService.Namespace, m.sanitize(evt.Platform), m.sanitize(seg.ID), m.cfg.Domain)
+			}
+			textBuffer.WriteString(seg.Text + " ")
+			htmlBuffer.WriteString(fmt.Sprintf(`<a href="https://matrix.to/#/%s">%s</a> `, html.EscapeString(mxid), html.EscapeString(seg.Text)))
+			mentionedUsers = appendUniqueUserID(mentionedUsers, id.UserID(mxid))
+			hasText = true
+		case internal.SegImage, internal.SegVideo, internal.SegAudio, internal.SegFile:
+			if err := flushText(); err != nil {
+				results = append(results, internal.SendResult{Error: err})
+			}
+
+			msgID, err := m.sendMedia(ctx, intent, rid, &seg, nextRelation())
+			if err != nil {
+				results = append(results, internal.SendResult{Error: err})
+			} else {
+				results = append(results, internal.SendResult{MsgID: msgID})
+			}
 		}
 	}
 
-	// 发送消息事件
-	resp, err := intent.SendMessageEvent(ctx, id.RoomID(roomID), event.EventMessage, content)
+	if err := flushText(); err != nil {
+		results = append(results, internal.SendResult{Error: err})
+	}
+
+	return results, nil
+}
+
+// appendUniqueUserID 仅在用户 ID 尚不存在时追加它。
+func appendUniqueUserID(users []id.UserID, user id.UserID) []id.UserID {
+	for _, existing := range users {
+		if existing == user {
+			return users
+		}
+	}
+	return append(users, user)
+}
+
+// reactionMappingID 根据目标、发送者和 emoji 推导表情回应的稳定标识。
+// 该哈希是确定性的，因此后续携带相同房间、目标、发送者和 emoji 的
+// "移除表情回应" 事件会解析到同一个映射键。
+func reactionMappingID(evt *internal.Event, segment internal.Segment) string {
+	if segment.ID != "" {
+		return segment.ID
+	}
+	senderID := ""
+	if evt.Sender != nil {
+		senderID = evt.Sender.ID
+	}
+	hash := sha256.New()
+	for _, value := range []string{evt.RoomID, evt.RefID, senderID, segment.Text} {
+		_, _ = hash.Write([]byte(value))
+		_, _ = hash.Write([]byte{0})
+	}
+	return "reaction:" + hex.EncodeToString(hash.Sum(nil))
+}
+
+// sendReaction 先将表情回应映射到目标消息，然后添加或撤销它。
+func (m *Matrix) sendReaction(ctx context.Context, roomID string, evt *internal.Event) ([]internal.SendResult, error) {
+	if evt.RefID == "" {
+		return nil, fmt.Errorf("Reaction Target Empty")
+	}
+	intent := m.getGhost(evt.Sender, evt.Platform)
+	rid := id.RoomID(roomID)
+	var results []internal.SendResult
+	for _, segment := range evt.Segments {
+		if segment.Type != internal.SegReaction || segment.Text == "" {
+			continue
+		}
+		mappingID := reactionMappingID(evt, segment)
+		if segment.Extra["remove"] == true {
+			target, ok := m.api.FindMapping(evt.Platform, mappingID, "matrix")
+			if !ok {
+				results = append(results, internal.SendResult{Error: fmt.Errorf("Matrix Reaction Mapping Not Found: %s", mappingID)})
+				continue
+			}
+			if _, err := intent.RedactEvent(ctx, rid, id.EventID(target)); err != nil {
+				results = append(results, internal.SendResult{Error: err})
+			}
+			continue
+		}
+
+		target, ok := m.api.FindMapping(evt.Platform, evt.RefID, "matrix")
+		if !ok {
+			target = evt.RefID
+		}
+		resp, err := intent.SendReaction(ctx, rid, id.EventID(target), segment.Text)
+		if err != nil {
+			results = append(results, internal.SendResult{Error: err})
+			continue
+		}
+		results = append(results, internal.SendResult{MsgID: resp.EventID.String(), MappingID: mappingID})
+	}
+	return results, nil
+}
+
+// sendMedia 上传片段媒体并将其作为 matrix 消息发送。
+func (m *Matrix) sendMedia(ctx context.Context, intent *appservice.IntentAPI,
+	roomID id.RoomID, seg *internal.Segment, relatesTo *event.RelatesTo,
+) (string, error) {
+	if seg.File == nil || seg.File.URL == "" {
+		return "", fmt.Errorf("Media Info Missing")
+	}
+
+	mxc, err := m.uploadFromURL(ctx, intent, seg.File.URL, seg.File.MimeType)
 	if err != nil {
 		return "", err
 	}
-	return resp.EventID.String(), nil
-}
 
-// sendEdit 发送编辑消息到 Matrix 房间
-// 参数:
-//   - ctx: 上下文
-//   - roomID: 目标房间 ID
-//   - evt: 包含新内容的编辑事件
-//
-// 返回:
-//   - string: Matrix 事件 ID
-//   - error: 错误信息
-func (m *Matrix) sendEdit(ctx context.Context, roomID string, evt *internal.Event) (string, error) {
-	intent := m.getGhost(evt)
-	newContent, _ := m.renderContent(ctx, intent, evt.Segs) // 渲染新内容
-
-	// 构建编辑消息（Body 以 "* " 开头表示编辑）
 	content := &event.MessageEventContent{
-		MsgType:    event.MsgText,
-		Body:       "* " + newContent.Body, // 旧客户端显示格式
-		NewContent: newContent,             // 新客户端使用的内容
-		RelatesTo: &event.RelatesTo{
-			Type:    event.RelReplace,    // 替换关系类型
-			EventID: id.EventID(evt.Ref), // 被编辑的原始消息 ID
+		Body:     seg.File.Name,
+		FileName: seg.File.Name,
+		URL:      id.ContentURIString(mxc),
+		Info: &event.FileInfo{
+			Size:     int(seg.File.Size),
+			MimeType: seg.File.MimeType,
+			Width:    seg.File.Width,
+			Height:   seg.File.Height,
+			Duration: seg.File.Duration * 1000,
 		},
+		RelatesTo: relatesTo,
 	}
 
-	resp, err := intent.SendMessageEvent(ctx, id.RoomID(roomID), event.EventMessage, content)
+	switch seg.Type {
+	case internal.SegImage:
+		content.MsgType = event.MsgImage
+	case internal.SegVideo:
+		content.MsgType = event.MsgVideo
+	case internal.SegAudio:
+		content.MsgType = event.MsgAudio
+	default:
+		content.MsgType = event.MsgFile
+	}
+
+	resp, err := intent.SendMessageEvent(ctx, roomID, event.EventMessage, content)
 	if err != nil {
 		return "", err
 	}
 	return resp.EventID.String(), nil
 }
 
-// sendRedact 撤回 Matrix 房间中的消息
-// 参数:
-//   - ctx: 上下文
-//   - roomID: 目标房间 ID
-//   - eventID: 要撤回的消息 ID
-//
-// 返回:
-//   - error: 错误信息
-func (m *Matrix) sendRedact(ctx context.Context, roomID, eventID string) error {
-	// 使用 Bot 账号撤回消息（需要权限）
-	_, err := m.as.BotIntent().RedactEvent(ctx, id.RoomID(roomID), id.EventID(eventID))
-	return err
+// sendRedact 为 revoke 事件撤销已映射的 matrix 消息。
+func (m *Matrix) sendRedact(ctx context.Context, roomID string, evt *internal.Event) ([]internal.SendResult, error) {
+	if evt.RefID == "" {
+		return nil, fmt.Errorf("Ref ID Empty")
+	}
+
+	targetID, ok := m.api.FindMapping(evt.Platform, evt.RefID, "matrix")
+	if !ok {
+		return nil, fmt.Errorf("Message Mapping Not Found")
+	}
+
+	_, err := m.as.BotIntent().RedactEvent(ctx, id.RoomID(roomID), id.EventID(targetID))
+	return nil, err
 }
 
-// renderContent 将内部消息段列表渲染为 Matrix 消息内容
-// 参数:
-//   - ctx: 上下文
-//   - intent: 发送者的 Intent API
-//   - segs: 内部消息段列表
-//
-// 返回:
-//   - *event.MessageEventContent: Matrix 消息内容
-//   - error: 错误信息
-func (m *Matrix) renderContent(ctx context.Context, intent *appservice.IntentAPI, segs []internal.Seg) (*event.MessageEventContent, error) {
-	var body strings.Builder     // 纯文本内容
-	var htmlBody strings.Builder // HTML 格式内容
-	content := &event.MessageEventContent{MsgType: event.MsgText}
+// getGhost 返回镜像事件发送者的 ghost 用户 intent。
+func (m *Matrix) getGhost(sender *internal.Sender, platform string) *appservice.IntentAPI {
+	if sender == nil {
+		return m.as.BotIntent()
+	}
 
-	for _, s := range segs {
-		switch s.Kind {
-		case "text":
-			// 文本段
-			txt := s.Raw["txt"].(string)
-			body.WriteString(txt)
-			htmlBody.WriteString(html.EscapeString(txt)) // HTML 转义
+	localpart := fmt.Sprintf("%s%s_%s", m.cfg.AppService.Namespace, platform, m.sanitize(sender.ID))
+	userID := id.NewUserID(localpart, m.cfg.Domain)
+	intent := m.as.Intent(userID)
 
-		case "image", "file", "video", "audio":
-			// 媒体段：上传后添加到消息中
-			if err := m.renderMediaSegment(ctx, intent, &s, content, &body, &htmlBody); err != nil {
-				// 上传失败时，降级为链接文本
-				urlStr := s.Raw["url"].(string)
-				name, _ := s.Raw["name"].(string)
-				if name == "" {
-					name = s.Kind
+	cacheKey := "ghost_" + userID.String()
+	if _, loaded := m.cache.LoadOrStore(cacheKey, sender.Avatar+sender.Name); !loaded {
+		name, avatar := sender.Name, sender.Avatar
+		m.serveMu.Lock()
+		profileCtx := m.serveCtx
+		if profileCtx == nil || profileCtx.Err() != nil || m.serveStop == nil {
+			m.serveMu.Unlock()
+			m.cache.Delete(cacheKey)
+			return intent
+		}
+		m.serveWG.Add(1)
+		m.serveMu.Unlock()
+		go func() {
+			defer m.serveWG.Done()
+			warn := func(message string, err error) {
+				if profileCtx.Err() == nil {
+					slog.Warn(message, "user_id", userID, "error", err)
 				}
-				link := fmt.Sprintf(" [%s: %s] ", name, urlStr)
-				body.WriteString(link)
-				htmlBody.WriteString(link)
 			}
-
-		case "mention":
-			// 提及段：转换为 Matrix 用户提及
-			m.renderMention(&s, &body, &htmlBody)
-		}
+			failed := false
+			if err := intent.EnsureRegistered(profileCtx); err != nil {
+				failed = true
+				warn("[Matrix]Ghost Register Failed", err)
+			} else if err := intent.SetDisplayName(profileCtx, name); err != nil {
+				failed = true
+				warn("[Matrix]Ghost Name Update Failed", err)
+			}
+			if !failed && avatar != "" {
+				mxc, err := m.uploadFromURL(profileCtx, intent, avatar, "")
+				if err != nil {
+					failed = true
+					warn("[Matrix]Ghost Avatar Upload Failed", err)
+				} else if uri, parseErr := id.ParseContentURI(mxc); parseErr != nil {
+					failed = true
+					warn("[Matrix]Ghost Avatar URI Invalid", parseErr)
+				} else if err = intent.SetAvatarURL(profileCtx, uri); err != nil {
+					failed = true
+					warn("[Matrix]Ghost Avatar Update Failed", err)
+				}
+			}
+			if failed {
+				m.cache.Delete(cacheKey)
+			}
+		}()
 	}
 
-	// 如果消息类型仍为文本（没有媒体），设置文本内容
-	if content.MsgType == event.MsgText {
-		content.Body = body.String()
-		content.Format = event.FormatHTML
-		content.FormattedBody = htmlBody.String()
-	}
-
-	return content, nil
-}
-
-// renderMediaSegment 渲染媒体段（上传并设置消息内容）
-// 参数:
-//   - ctx: 上下文
-//   - intent: 发送者的 Intent API
-//   - seg: 媒体段
-//   - content: 消息内容（将被修改为媒体消息）
-//   - body: 纯文本内容（不使用，用于 API 兼容）
-//   - htmlBody: HTML 内容（不使用，用于 API 兼容）
-//
-// 返回:
-//   - error: 错误信息
-func (m *Matrix) renderMediaSegment(ctx context.Context, intent *appservice.IntentAPI, seg *internal.Seg, content *event.MessageEventContent, body, htmlBody *strings.Builder) error {
-	urlStr := seg.Raw["url"].(string)
-	name, _ := seg.Raw["name"].(string)
-	if name == "" {
-		name = seg.Kind // 如果没有文件名，使用段类型
-	}
-
-	// 上传媒体文件
-	mxc, err := m.uploadMedia(ctx, intent, urlStr, "")
-	if err != nil {
-		return err
-	}
-
-	// 设置消息内容为媒体消息
-	content.URL = id.ContentURIString(mxc)
-	content.Body = name
-	content.FileName = name
-
-	// 初始化文件信息
-	if content.Info == nil {
-		content.Info = &event.FileInfo{}
-	}
-
-	// 设置文件大小（如果有）
-	if size, ok := seg.Raw["size"]; ok {
-		switch v := size.(type) {
-		case int64:
-			content.Info.Size = int(v)
-		case int:
-			content.Info.Size = v
-		case float64:
-			content.Info.Size = int(v)
-		}
-	}
-
-	// 设置消息类型（图片/视频/音频/文件）
-	content.MsgType = map[string]event.MessageType{
-		"image": event.MsgImage,
-		"video": event.MsgVideo,
-		"audio": event.MsgAudio,
-		"file":  event.MsgFile,
-	}[seg.Kind]
-
-	return nil
-}
-
-// renderMention 渲染提及段（转换为 Matrix 用户 ID）
-// 参数:
-//   - seg: 提及段
-//   - body: 纯文本内容
-//   - htmlBody: HTML 内容（包含超链接）
-func (m *Matrix) renderMention(seg *internal.Seg, body, htmlBody *strings.Builder) {
-	u := seg.Raw["user"].(string)
-
-	var mxid string
-	// 如果是纯数字（QQ 号），构建 Ghost 用户 ID
-	if _, err := fmt.Sscanf(u, "%d", new(int64)); err == nil {
-		localpart := fmt.Sprintf("%s%s_%s", m.cfg.AppService.Namespace, "qq", u)
-		mxid = id.NewUserID(localpart, m.cfg.Domain).String()
-	} else {
-		// 否则直接使用（可能已是 Matrix ID）
-		mxid = u
-	}
-
-	// 添加到内容中（HTML 格式包含 matrix.to 链接）
-	body.WriteString(mxid + " ")
-	htmlBody.WriteString(fmt.Sprintf(`<a href="https://matrix.to/#/%s">%s</a> `, mxid, mxid))
+	return intent
 }
